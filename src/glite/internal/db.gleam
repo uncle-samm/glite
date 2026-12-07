@@ -5,6 +5,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode as dyn
 import gleam/int
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import glite/config.{type Config}
@@ -26,11 +27,19 @@ pub type Limits {
 }
 
 pub fn limits(config: Config, deadline: Int) -> Limits {
+  limits_with_timeout(config, deadline, config.call_timeout_ms)
+}
+
+pub fn limits_with_timeout(
+  config: Config,
+  deadline: Int,
+  timeout_ms: Int,
+) -> Limits {
   Limits(
     max_rows: config.max_rows,
     max_batch: config.max_batch,
     deadline:,
-    timeout_ms: config.call_timeout_ms,
+    timeout_ms:,
   )
 }
 
@@ -279,6 +288,55 @@ pub fn query_one(
       Error(error.Decode("expected one row, got more", row: 1, column: 0))
     Error(e) -> Error(e)
   }
+}
+
+pub fn query_optional(
+  db: Db,
+  limits: Limits,
+  sql: String,
+  params: List(Value),
+  decoder: RowDecoder(a),
+) -> Result(Option(a), Error) {
+  let one = Limits(..limits, max_rows: 1)
+  case query_with(db, one, sql, params, decoder) {
+    Ok([row]) -> Ok(Some(row))
+    Ok([]) -> Ok(None)
+    Ok(_) -> panic as "glite: a query limited to one row returned more"
+    Error(error.RowLimitExceeded(_)) ->
+      Error(error.Decode(
+        "expected at most one row, got more",
+        row: 1,
+        column: 0,
+      ))
+    Error(e) -> Error(e)
+  }
+}
+
+pub fn query_exists(
+  db: Db,
+  limits: Limits,
+  sql: String,
+  params: List(Value),
+) -> Result(Bool, Error) {
+  let one = Limits(..limits, max_rows: 1)
+  case query(db, one, sql, params) {
+    Ok(Rows(rows: [_, ..], ..)) | Error(error.RowLimitExceeded(_)) -> Ok(True)
+    Ok(Rows(rows: [], ..)) -> Ok(False)
+    Error(e) -> Error(e)
+  }
+}
+
+pub fn wal_checkpoint(
+  db: Db,
+  limits: Limits,
+  mode: String,
+) -> Result(#(Bool, Int, Int), Error) {
+  query_one(db, limits, "PRAGMA wal_checkpoint(" <> mode <> ")", [], {
+    use busy <- decode.element(0, decode.int)
+    use log_frames <- decode.element(1, decode.int)
+    use checkpointed_frames <- decode.element(2, decode.int)
+    decode.success(#(busy != 0, log_frames, checkpointed_frames))
+  })
 }
 
 pub fn exec_many(

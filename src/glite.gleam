@@ -30,6 +30,7 @@
 //// ```
 
 import gleam/dynamic.{type Dynamic}
+import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import glite/config.{type Config}
@@ -77,6 +78,30 @@ pub type TransactionError(e) {
 /// What `backup` wrote.
 pub type Backup {
   Backup(path: String, bytes: Int)
+}
+
+/// How `wal_checkpoint` moves WAL frames back into the database file.
+pub type CheckpointMode {
+  /// Checkpoint as many frames as possible without waiting for readers or writers.
+  Passive
+  /// Wait for writers and readers, then checkpoint all frames.
+  Full
+  /// Like `Full`, and wait for readers to finish with the WAL so writers restart from the start.
+  Restart
+  /// Like `Restart`, and truncate the WAL file to zero bytes.
+  Truncate
+}
+
+/// What `wal_checkpoint` reported.
+pub type Checkpoint {
+  Checkpoint(
+    /// True when the checkpoint was blocked by another reader or writer.
+    busy: Bool,
+    /// Total number of modified frames in the WAL file (or -1 if not in WAL mode).
+    log_frames: Int,
+    /// Number of frames moved back into the database file (or -1 if not in WAL mode).
+    checkpointed_frames: Int,
+  )
 }
 
 // =============================================================================
@@ -162,6 +187,30 @@ pub fn query_one(
   decoder: RowDecoder(a),
 ) -> Result(a, Error) {
   run(conn, fn(db, limits) { db.query_one(db, limits, sql, params, decoder) })
+}
+
+/// Run a query that returns zero or one row, and decode it. Returns `Ok(None)`
+/// on no rows, `Ok(Some(row))` on one row, and a `Decode` error on more than
+/// one. It stops reading at the second row.
+pub fn query_optional(
+  conn: Connection,
+  sql: String,
+  params: List(Param),
+  decoder: RowDecoder(a),
+) -> Result(Option(a), Error) {
+  run(conn, fn(db, limits) {
+    db.query_optional(db, limits, sql, params, decoder)
+  })
+}
+
+/// Return whether a query matches at least one row. It stops reading after the
+/// first row, so it is cheap even when many rows match.
+pub fn query_exists(
+  conn: Connection,
+  sql: String,
+  params: List(Param),
+) -> Result(Bool, Error) {
+  run(conn, fn(db, limits) { db.query_exists(db, limits, sql, params) })
 }
 
 /// Run a query and return its column names and raw rows.
@@ -258,20 +307,62 @@ pub fn set_user_version(conn: Connection, version: Int) -> Result(Nil, Error) {
   run(conn, fn(db, _limits) { db.set_user_version(db, version) })
 }
 
+/// Run `PRAGMA wal_checkpoint` in `mode` to move WAL frames back into the
+/// database file.
+pub fn wal_checkpoint(
+  conn: Connection,
+  mode: CheckpointMode,
+) -> Result(Checkpoint, Error) {
+  let mode_name = case mode {
+    Passive -> "PASSIVE"
+    Full -> "FULL"
+    Restart -> "RESTART"
+    Truncate -> "TRUNCATE"
+  }
+  use #(busy, log_frames, checkpointed_frames) <- result.map(
+    run(conn, fn(db, limits) { db.wal_checkpoint(db, limits, mode_name) }),
+  )
+  Checkpoint(busy:, log_frames:, checkpointed_frames:)
+}
+
 /// Write a consistent copy of the database to `path` with `VACUUM INTO`,
 /// check the copy with `PRAGMA integrity_check`, and fsync it. `path` must
 /// not exist yet.
 ///
 /// Only the copy runs on the connection, within `call_timeout_ms`; writers
-/// wait while it is made. The check and the fsync run in the calling process
-/// afterwards, so they never hold up the connection, and they take as long as
-/// the database's size needs. A copy that fails, is interrupted, or doesn't
-/// pass the check is deleted, so the same path can be tried again.
+/// wait while it is made. For large databases where the copy needs longer
+/// than normal queries, use `backup_with_timeout`. The check and the fsync
+/// run in the calling process afterwards, so they never hold up the
+/// connection, and they take as long as the database's size needs. A copy
+/// that fails, is interrupted, or doesn't pass the check is deleted, so the
+/// same path can be tried again.
 ///
 /// Never pass a path that came from user input: the copy is written wherever
 /// the VM can write.
 pub fn backup(conn: Connection, to path: String) -> Result(Backup, Error) {
-  use Nil <- result.try(run(conn, fn(db, _limits) { db.backup(db, path) }))
+  backup_with_timeout(conn, to: path, timeout_ms: conn.config.call_timeout_ms)
+}
+
+/// Like `backup`, with an explicit timeout in milliseconds for the `VACUUM INTO`
+/// step instead of `config.call_timeout_ms`. This lets normal queries keep a
+/// tight call timeout while large backups get their own bound.
+pub fn backup_with_timeout(
+  conn: Connection,
+  to path: String,
+  timeout_ms timeout_ms: Int,
+) -> Result(Backup, Error) {
+  use Nil <- result.try(case timeout_ms > 0 {
+    True -> Ok(Nil)
+    False ->
+      Error(error.InvalidConfig(
+        "backup timeout_ms must be positive, got " <> int.to_string(timeout_ms),
+      ))
+  })
+  use Nil <- result.try(
+    call_with_timeout(conn, Plain, timeout_ms, fn(db, _limits) {
+      db.backup(db, path)
+    }),
+  )
   use bytes <- result.map(db.verify_backup(path))
   Backup(path:, bytes:)
 }
@@ -371,6 +462,15 @@ fn call(
   wrap: Wrap,
   job: fn(Db, db.Limits) -> Result(a, b),
 ) -> Result(a, b) {
+  call_with_timeout(conn, wrap, conn.config.call_timeout_ms, job)
+}
+
+fn call_with_timeout(
+  conn: Connection,
+  wrap: Wrap,
+  timeout_ms: Int,
+  job: fn(Db, db.Limits) -> Result(a, b),
+) -> Result(a, b) {
   case holding(conn.lock) {
     True ->
       panic as "glite: a Connection was called from inside its own transaction; use the Tx instead"
@@ -378,7 +478,7 @@ fn call(
   }
   let Connection(lock:, db:, config:) = conn
   let job = fn(deadline) {
-    let result = job(db, db.limits(config, deadline))
+    let result = job(db, db.limits_with_timeout(config, deadline, timeout_ms))
     // Every job leaves the connection in autocommit mode: one that returned
     // with a transaction still open is a bug in glite. The panic rolls it
     // back through `cleanup`.
@@ -387,6 +487,6 @@ fn call(
       False -> panic as "glite: a job left a transaction open"
     }
   }
-  ffi_call(lock, config.call_timeout_ms, wrap, job, fn() { db.rollback(db) })
+  ffi_call(lock, timeout_ms, wrap, job, fn() { db.rollback(db) })
   |> from_dynamic
 }

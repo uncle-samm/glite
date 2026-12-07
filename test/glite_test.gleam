@@ -6,6 +6,7 @@ import glite
 import glite/config
 import glite/decode
 import glite/error
+import glite/tx
 import glite/value
 import helpers
 
@@ -408,6 +409,128 @@ pub fn user_version_test() {
   let assert Ok(Nil) = glite.set_user_version(conn, 7)
   let assert Ok(7) = glite.user_version(conn)
   let assert Error(error.Encode(_)) = glite.set_user_version(conn, -1)
+}
+
+pub fn query_optional_and_exists_test() {
+  let conn = users()
+  let assert Ok(None) =
+    glite.query_optional(
+      conn,
+      "SELECT name FROM users WHERE id = ?",
+      [glite.int(1)],
+      decode.single(decode.text),
+    )
+  let assert Ok(False) =
+    glite.query_exists(conn, "SELECT 1 FROM users WHERE id = ?", [glite.int(1)])
+
+  let assert Ok(2) =
+    glite.exec_many(conn, "INSERT INTO users (name) VALUES (?)", [
+      [glite.text("Ada")],
+      [glite.text("Grace")],
+    ])
+  let assert Ok(Some("Ada")) =
+    glite.query_optional(
+      conn,
+      "SELECT name FROM users WHERE name = ?",
+      [glite.text("Ada")],
+      decode.single(decode.text),
+    )
+  let assert Error(error.Decode(row: 1, column: 0, ..)) =
+    glite.query_optional(
+      conn,
+      "SELECT name FROM users",
+      [],
+      decode.single(decode.text),
+    )
+  let assert Ok(True) = glite.query_exists(conn, "SELECT 1 FROM users", [])
+
+  let assert Ok(#(Some("Grace"), True, None, False)) =
+    glite.transaction(conn, glite.Deferred, fn(t) {
+      let assert Ok(found) =
+        tx.query_optional(
+          t,
+          "SELECT name FROM users WHERE name = ?",
+          [glite.text("Grace")],
+          decode.single(decode.text),
+        )
+      let assert Ok(any) = tx.query_exists(t, "SELECT 1 FROM users", [])
+      let assert Ok(missing) =
+        tx.query_optional(
+          t,
+          "SELECT name FROM users WHERE name = ?",
+          [glite.text("Nobody")],
+          decode.single(decode.text),
+        )
+      let assert Ok(none_exist) =
+        tx.query_exists(t, "SELECT 1 FROM users WHERE name = ?", [
+          glite.text("Nobody"),
+        ])
+      Ok(#(found, any, missing, none_exist))
+    })
+}
+
+pub fn decode_single_and_from_result_test() {
+  let conn = users()
+  let assert Ok(1) =
+    glite.exec(conn, "INSERT INTO users (name) VALUES (?)", [glite.text("ada")])
+  let uppercase_only =
+    decode.then(decode.single(decode.text), fn(name) {
+      case string.uppercase(name) == name {
+        True -> decode.from_result(Ok(name), at: 0)
+        False -> decode.from_result(Error("name must be uppercase"), at: 0)
+      }
+    })
+  let assert Error(error.Decode(
+    message: "name must be uppercase",
+    row: 0,
+    column: 0,
+  )) = glite.query_one(conn, "SELECT name FROM users", [], uppercase_only)
+  let assert Ok(1) =
+    glite.query_one(
+      conn,
+      "SELECT count(*) FROM users",
+      [],
+      decode.single(decode.int),
+    )
+}
+
+pub fn secure_delete_and_wal_checkpoint_test() {
+  use path <- helpers.with_file("checkpoint")
+  let cfg = config.new(path) |> config.secure_delete(True)
+  let assert Ok(conn) = glite.connect(cfg)
+  let assert Ok(1) =
+    glite.query_one(conn, "PRAGMA secure_delete", [], decode.single(decode.int))
+  let assert Ok(Nil) =
+    glite.exec_script(
+      conn,
+      "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1), (2)",
+    )
+  let assert Ok(cp) = glite.wal_checkpoint(conn, glite.Truncate)
+  let assert False = cp.busy
+  let assert True = cp.log_frames >= 0
+  let assert True = cp.checkpointed_frames >= 0
+  let assert Ok(Nil) = glite.disconnect(conn)
+}
+
+pub fn backup_with_timeout_test() {
+  use path <- helpers.with_file("backup_timeout_src")
+  use copy <- helpers.with_file("backup_timeout_dst")
+  let assert Ok(conn) = glite.connect(config.new(path))
+  let assert Ok(Nil) =
+    glite.exec_script(
+      conn,
+      "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42)",
+    )
+  let assert Error(error.InvalidConfig(_)) =
+    glite.backup_with_timeout(conn, to: copy, timeout_ms: 0)
+  let assert Ok(done) =
+    glite.backup_with_timeout(conn, to: copy, timeout_ms: 30_000)
+  let assert True = done.bytes > 0
+  let assert Ok(copied) = glite.connect(config.new(copy))
+  let assert Ok(42) =
+    glite.query_one(copied, "SELECT x FROM t", [], decode.single(decode.int))
+  let assert Ok(Nil) = glite.disconnect(copied)
+  let assert Ok(Nil) = glite.disconnect(conn)
 }
 
 // =============================================================================

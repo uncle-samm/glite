@@ -115,6 +115,26 @@ pub fn fail(message: String, at column: Int) -> RowDecoder(a) {
   RowDecoder(fn(_row) { Error(Failure(message, column)) })
 }
 
+/// Turn a `Result` into a `RowDecoder`, failing at `column` on `Error`.
+/// Handy inside `then` when validating or parsing a decoded column into a
+/// domain type.
+pub fn from_result(result: Result(a, String), at column: Int) -> RowDecoder(a) {
+  case result {
+    Ok(value) -> success(value)
+    Error(message) -> fail(message, at: column)
+  }
+}
+
+/// Decode a single-column row (column 0) with `decoder`.
+///
+/// ```gleam
+/// glite.query_one(conn, "SELECT COUNT(*) FROM users", [], decode.single(decode.int))
+/// ```
+pub fn single(decoder: ValueDecoder(a)) -> RowDecoder(a) {
+  use value <- element(0, decoder)
+  success(value)
+}
+
 /// An integer.
 pub fn int(value: Value) -> Result(Int, String) {
   case value {

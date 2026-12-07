@@ -129,6 +129,17 @@ pub fn statement_cache(config: Config, size: Int) -> Config {
   Config(..config, statement_cache: size)
 }
 
+/// Overwrite deleted content with zeros (`PRAGMA secure_delete`). Useful when
+/// a database stores secrets or credentials that should not linger in free
+/// pages after `DELETE`.
+pub fn secure_delete(config: Config, enabled: Bool) -> Config {
+  let value = case enabled {
+    True -> "ON"
+    False -> "OFF"
+  }
+  pragma(config, "secure_delete", value)
+}
+
 /// Add a PRAGMA to run when the database opens, after the ones before it.
 /// The name must be lowercase letters and underscores, and the value a
 /// number or a bare word, such as `pragma("cache_size", "-8000")`.

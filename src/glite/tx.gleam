@@ -21,6 +21,7 @@
 //// process, panics: its statements would run without holding the
 //// connection, in the middle of someone else's work.
 
+import gleam/option.{type Option}
 import glite/decode.{type RowDecoder}
 import glite/error.{type Error}
 import glite/internal/db.{type Db, type Limits, type Token}
@@ -94,6 +95,29 @@ pub fn query_one(
 ) -> Result(a, Error) {
   use <- running(tx)
   db.query_one(tx.db, tx.limits, sql, params, decoder)
+}
+
+/// Run a query that returns zero or one row, and decode it. More than one row
+/// is a `Decode` error.
+pub fn query_optional(
+  tx: Tx,
+  sql: String,
+  params: List(Value),
+  decoder: RowDecoder(a),
+) -> Result(Option(a), Error) {
+  use <- running(tx)
+  db.query_optional(tx.db, tx.limits, sql, params, decoder)
+}
+
+/// Return whether a query matches at least one row. Stops reading after the
+/// first row.
+pub fn query_exists(
+  tx: Tx,
+  sql: String,
+  params: List(Value),
+) -> Result(Bool, Error) {
+  use <- running(tx)
+  db.query_exists(tx.db, tx.limits, sql, params)
 }
 
 /// The database's `user_version`, for schema migrations.

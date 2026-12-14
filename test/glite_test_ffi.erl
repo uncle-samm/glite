@@ -1,6 +1,6 @@
 -module(glite_test_ffi).
 -export([temp_path/1, delete_db/1, rescue/1, mailbox_size/0, kill_helper/1, queue_length/1, collect_garbage/0,
-         esqlite_has_finalize/0, file_exists/1, cached_statements/1]).
+         esqlite_has_finalize/0, esqlite_version/0, file_exists/1, cached_statements/1]).
 
 temp_path(Name) ->
     Dir = case os:getenv("TMPDIR") of false -> "/tmp"; D -> D end,
@@ -41,6 +41,13 @@ collect_garbage() ->
 esqlite_has_finalize() ->
     {module, esqlite3_nif} = code:ensure_loaded(esqlite3_nif),
     erlang:function_exported(esqlite3_nif, finalize_query_statement, 1).
+
+%% The esqlite in use, as {Major, Minor, Patch}.
+esqlite_version() ->
+    _ = application:load(esqlite),
+    {ok, Vsn} = application:get_key(esqlite, vsn),
+    [Major, Minor, Patch] = [list_to_integer(Part) || Part <- string:split(Vsn, ".", all)],
+    {Major, Minor, Patch}.
 
 file_exists(Path) ->
     filelib:is_file(Path).

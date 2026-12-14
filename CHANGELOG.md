@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.1 - 2026-12-14
+
+### Fixed
+
+- An open that failed, such as one of a path in a directory that does not
+  exist, could free SQLite's connection handle twice. esqlite 0.10.0 closed
+  the handle when `sqlite3_open` failed, then closed it again when the
+  resource was released. That aborted the VM ("double free or corruption"),
+  or closed another connection opened since in the same memory. esqlite
+  0.10.1 closes it once. glite 0.6.0 locked 0.10.1 but still allowed 0.10.0,
+  so a project could resolve the broken version. glite now requires esqlite
+  0.10.1 or later.
+
 ## v0.6.0 - 2026-11-15
 
 ### Fixed

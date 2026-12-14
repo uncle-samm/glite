@@ -758,6 +758,45 @@ pub fn esqlite_still_has_finalize_test() {
 @external(erlang, "glite_test_ffi", "esqlite_has_finalize")
 fn esqlite_has_finalize() -> Bool
 
+pub fn esqlite_closes_a_failed_open_once_test() {
+  // esqlite 0.10.0 closed the handle of an open that failed, then closed it
+  // again in the resource's destructor: a double free. 0.10.1 closes it once.
+  // The test below catches it most of the time; this one always does.
+  let #(major, minor, patch) = esqlite_version()
+  let at_least_0_10_1 = case major, minor {
+    0, minor if minor < 10 -> False
+    0, 10 -> patch >= 1
+    _, _ -> True
+  }
+  let assert True = at_least_0_10_1
+}
+
+pub fn many_failed_opens_leave_the_vm_working_test() {
+  // With esqlite 0.10.0, the second close of a failed open's handle either
+  // aborted the VM ("double free or corruption") or closed a connection
+  // opened since in the same memory, whose next call then failed with
+  // SQLITE_MISUSE: 8 runs in 10 of this test failed one way or the other.
+  use path <- helpers.with_file("after_failed_opens")
+  let unopenable = path <> ".missing-dir/never.db"
+  list.each(list.repeat(Nil, 2000), fn(_) {
+    let assert Error(_) = glite.connect(config.new(unopenable))
+    let assert Ok(other) = glite.connect(config.memory())
+    let assert Ok(1) = glite.query_one(other, "SELECT 1", [], int_column())
+    let assert Ok(Nil) = glite.disconnect(other)
+    Nil
+  })
+  helpers.collect_garbage()
+  // SQLite still opens, writes and reads databases afterwards.
+  let assert Ok(conn) = glite.connect(config.new(path))
+  let assert Ok(Nil) =
+    glite.exec_script(conn, "CREATE TABLE t (x); INSERT INTO t VALUES (7)")
+  let assert Ok(7) = glite.query_one(conn, "SELECT x FROM t", [], int_column())
+  let assert Ok(Nil) = glite.disconnect(conn)
+}
+
+@external(erlang, "glite_test_ffi", "esqlite_version")
+fn esqlite_version() -> #(Int, Int, Int)
+
 // =============================================================================
 // Helpers
 // =============================================================================
